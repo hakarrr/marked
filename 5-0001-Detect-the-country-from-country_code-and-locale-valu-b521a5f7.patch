@@ -1,0 +1,165 @@
+From fa2747273eecd7467df5ebbdb861b98f4c76f4fc Mon Sep 17 00:00:00 2001
+From: hakarrr <191973953+hakarrr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:47:54 +0530
+Subject: [PATCH] Detect the country from country_code and locale values in the
+ report
+
+The report guesses the target's countries from the extracted profile
+data, but only looked at the "country" and "locale" fields. Extractors
+that fill "country_code" (chess.com, Bunq.me and others) were ignored,
+a locale such as "en_US" or "pt-BR" matched nothing, a list value was
+silently dropped by a swallowed exception, and an empty country went to a
+fuzzy search.
+
+Move the lookup into _country_tag(): it takes a name, a two-letter code
+or the region part of a locale, uses the first item of a list, and
+returns None for empty or non-string values. country_code is now read
+like country.
+
+Co-authored-by: GeneralTony007 <144252170+GeneralTony007@users.noreply.github.com>
+---
+ maigret/report.py              | 48 +++++++++++++++++++++---------
+ tests/test_report_countries.py | 53 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 87 insertions(+), 14 deletions(-)
+ create mode 100644 tests/test_report_countries.py
+
+diff --git a/maigret/report.py b/maigret/report.py
+index 9ad20bc..5758bca 100644
+--- a/maigret/report.py
++++ b/maigret/report.py
+@@ -6,11 +6,12 @@ import ipaddress
+ import json
+ import logging
+ import os
++import re
+ import socket
+ import tempfile
+ import zipfile
+ from datetime import datetime
+-from typing import Dict, Any
++from typing import Dict, Any, Optional
+ from urllib.parse import urlparse
+ from xml.etree import ElementTree
+ 
+@@ -680,6 +681,35 @@ def generate_report_template(is_pdf: bool):
+     return template, css_content
+ 
+ 
++COUNTRY_FIELDS = ("country", "country_code", "locale")
++
++
++def _country_tag(pycountry, value) -> Optional[str]:
++    """Lowercase ISO 3166 alpha-2 code for an extracted country-like value.
++
++    Accepts a country name, a two-letter code or a locale such as "en_US" or
++    "pt-BR" (the region part is used). Returns None when nothing matches.
++    """
++    if isinstance(value, (list, tuple)):
++        value = value[0] if value else None
++    if not isinstance(value, str) or not value.strip():
++        return None
++    value = value.strip()
++
++    try:
++        locale_match = re.fullmatch(r"[a-zA-Z]{2,3}[_-]([a-zA-Z]{2})", value)
++        if locale_match:
++            value = locale_match.group(1)
++        if is_country_tag(value):
++            country = pycountry.countries.get(alpha_2=value)
++        else:
++            country = pycountry.countries.search_fuzzy(value)[0]
++        return country.alpha_2.lower() if country else None
++    except Exception as e:
++        logging.debug("Pycountry exception: %s", str(e), exc_info=True)
++        return None
++
++
+ def generate_report_context(username_results: list):
+     brief_text = []
+     usernames = {}
+@@ -740,20 +770,10 @@ def generate_report_context(username_results: list):
+                         supposed_data[field] = []
+                     supposed_data[field].append(v)
+                     # suppose country
+-                    if k in ["country", "locale"]:
+-                        try:
+-                            if is_country_tag(v):
+-                                country = pycountry.countries.get(alpha_2=v)
+-                                tag = country.alpha_2.lower()  # type: ignore[union-attr]
+-                            else:
+-                                tag = pycountry.countries.search_fuzzy(v)[
+-                                    0
+-                                ].alpha_2.lower()  # type: ignore[attr-defined]
++                    if k in COUNTRY_FIELDS:
++                        tag = _country_tag(pycountry, v)
++                        if tag:
+                             tags[tag] = tags.get(tag, 0) + 1
+-                        except Exception as e:
+-                            logging.debug(
+-                                "Pycountry exception: %s", str(e), exc_info=True
+-                            )
+ 
+             new_usernames = dictionary.get("ids_usernames")
+             if new_usernames:
+diff --git a/tests/test_report_countries.py b/tests/test_report_countries.py
+new file mode 100644
+index 0000000..b4299d3
+--- /dev/null
++++ b/tests/test_report_countries.py
+@@ -0,0 +1,53 @@
++"""Country detection from extracted profile data in the report context."""
++
++import pytest
++
++from maigret.report import generate_report_context
++from maigret.result import MaigretCheckResult, MaigretCheckStatus
++from maigret.sites import MaigretSite
++
++
++def _context(**ids_data):
++    result = MaigretCheckResult(
++        "alice",
++        "Site",
++        "https://site.example/alice",
++        MaigretCheckStatus.CLAIMED,
++        ids_data=ids_data,
++    )
++    results = {
++        "Site": {
++            "username": "alice",
++            "parsing_enabled": True,
++            "url_main": "https://site.example/",
++            "url_user": "https://site.example/alice",
++            "status": result,
++            "http_status": 200,
++            "is_similar": False,
++            "rank": 1,
++            "site": MaigretSite("Site", {}),
++        }
++    }
++    return generate_report_context([("alice", "username", results)])
++
++
++@pytest.mark.parametrize(
++    "field, value, expected",
++    [
++        ("country", "US", [("us", 1)]),
++        ("country", "Germany", [("de", 1)]),
++        ("country", ["Germany", "France"], [("de", 1)]),
++        # extractors such as chess.com or the Bunq.me one fill country_code
++        ("country_code", "US", [("us", 1)]),
++        ("country_code", "gb", [("gb", 1)]),
++        # a locale carries the region after the language
++        ("locale", "en_US", [("us", 1)]),
++        ("locale", "pt-BR", [("br", 1)]),
++        ("country", "Atlantis", []),
++        ("country", "", []),
++        ("country", 12, []),
++        ("country_code", None, []),
++    ],
++)
++def test_report_context_detects_country(field, value, expected):
++    assert _context(**{field: value})["countries_tuple_list"] == expected
+-- 
+2.34.1
+
