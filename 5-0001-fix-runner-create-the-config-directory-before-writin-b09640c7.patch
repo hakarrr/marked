@@ -1,0 +1,57 @@
+From 8f5b04643faac6ef4934b92df1258607c7ae5c3e Mon Sep 17 00:00:00 2001
+From: hakarrr <191973953+hakarrr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:53:29 +0530
+Subject: [PATCH] fix(runner): create the config directory before writing the
+ provider config
+
+
+Co-authored-by: GeneralTony007 <144252170+GeneralTony007@users.noreply.github.com>
+---
+ internal/runner/config.go      |  5 +++++
+ internal/runner/config_test.go | 10 ++++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/internal/runner/config.go b/internal/runner/config.go
+index 465e182..00f6121 100644
+--- a/internal/runner/config.go
++++ b/internal/runner/config.go
+@@ -2,6 +2,7 @@ package runner
+ 
+ import (
+ 	"os"
++	"path/filepath"
+ 
+ 	"gopkg.in/yaml.v3"
+ 
+@@ -13,6 +14,10 @@ import (
+ 
+ // createProviderConfigYAML marshals the input map to the given location on the disk
+ func createProviderConfigYAML(configFilePath string) error {
++	// the config directory does not exist on a first run
++	if err := os.MkdirAll(filepath.Dir(configFilePath), 0o755); err != nil {
++		return err
++	}
+ 	configFile, err := os.Create(configFilePath)
+ 	if err != nil {
+ 		return err
+diff --git a/internal/runner/config_test.go b/internal/runner/config_test.go
+index 6d8e001..74076cc 100644
+--- a/internal/runner/config_test.go
++++ b/internal/runner/config_test.go
+@@ -31,3 +31,13 @@ func TestProviderConfigListsSourcesThatAcceptKeys(t *testing.T) {
+ 		t.Errorf("provider config lists keyless source waybackarchive: %s", data)
+ 	}
+ }
++
++func TestCreateProviderConfigCreatesMissingDirectory(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "missing", "urlfinder", "provider-config.yaml")
++	if err := createProviderConfigYAML(path); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := os.Stat(path); err != nil {
++		t.Fatal(err)
++	}
++}
+-- 
+2.34.1
+

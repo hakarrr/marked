@@ -1,0 +1,80 @@
+From 427afa912cee49c9b389b270fc428dffcfb3107d Mon Sep 17 00:00:00 2001
+From: hakarrr <191973953+hakarrr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:48:13 +0530
+Subject: [PATCH] fix: return an error from ToIP4 for IPv6 addresses with no
+ IPv4 form
+
+
+Co-authored-by: GeneralTony007 <144252170+GeneralTony007@users.noreply.github.com>
+---
+ ip.go      | 16 ++++++++--------
+ ip_test.go | 24 ++++++++++++++++++++++++
+ 2 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/ip.go b/ip.go
+index 2941020..1147f0a 100644
+--- a/ip.go
++++ b/ip.go
+@@ -939,19 +939,19 @@ func ToIP6(host string) (string, error) {
+ 	}
+ }
+ 
+-// ToIP6 converts an IP to IP4
++// ToIP4 converts an IP to IP4. It returns ParseIPError if the host is not an
++// IP address or is an IPv6 address that has no IPv4 form.
+ func ToIP4(host string) (string, error) {
+ 	ip := net.ParseIP(host)
+-	switch {
+-	default:
++	if ip == nil {
+ 		return "", ParseIPError
+-	case ip == nil:
++	}
++	ip4 := ip.To4()
++	if ip4 == nil {
+ 		return "", ParseIPError
+-	case ip.To4() != nil:
+-		return host, nil
+-	case ip.To16() != nil:
+-		return ip.To4().String(), nil
+ 	}
++	// an IPv4-mapped IPv6 address (::ffff:10.0.0.1) is returned as plain IPv4
++	return ip4.String(), nil
+ }
+ 
+ // FmtIP4MappedIP6 prints an ip4-mapped as ip6 with ip6 format
+diff --git a/ip_test.go b/ip_test.go
+index 9761d58..8abde1a 100644
+--- a/ip_test.go
++++ b/ip_test.go
+@@ -415,3 +415,27 @@ func TestCoalesceCIDRsLeadingZeroIPv6(t *testing.T) {
+ 	require.Len(t, v6, 1)
+ 	require.Equal(t, "64:ff9b::/96", v6[0].String())
+ }
++
++func TestToIP4(t *testing.T) {
++	tests := []struct {
++		in      string
++		want    string
++		wantErr bool
++	}{
++		{in: "10.0.0.1", want: "10.0.0.1"},
++		{in: "::ffff:10.0.0.1", want: "10.0.0.1"},
++		{in: "2001:db8::1", wantErr: true},
++		{in: "not-an-ip", wantErr: true},
++		{in: "", wantErr: true},
++	}
++	for _, tt := range tests {
++		got, err := ToIP4(tt.in)
++		if tt.wantErr {
++			require.Error(t, err, tt.in)
++			require.Empty(t, got, tt.in)
++			continue
++		}
++		require.NoError(t, err, tt.in)
++		require.Equal(t, tt.want, got, tt.in)
++	}
++}
+-- 
+2.34.1
+

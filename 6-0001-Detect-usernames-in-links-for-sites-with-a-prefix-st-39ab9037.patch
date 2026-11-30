@@ -1,0 +1,72 @@
+From 426708b152ba5ac73fa8dd885e67ce8c28b114ef Mon Sep 17 00:00:00 2001
+From: hakarrr <191973953+hakarrr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:54:02 +0530
+Subject: [PATCH] Detect usernames in links for sites with a prefix-style
+ regexCheck
+
+The URL pattern built for a site embeds its regexCheck as the whole
+username. Maigret applies regexCheck with re.search, so an entry such as
+Soobshestva's "^[^0-9]" (the name must not start with a digit) only
+constrains the first character, and the embedded pattern then matched a
+one-character username. detect_username() returned None for
+http://www.soobshestva.ru/forum/user/lisa/, so profile links to that site
+were not recognised when Maigret follows links found on other pages.
+
+When the regexp starts with ^ but has no closing $, let the rest of the
+name follow, up to the next /, ? or #. Anchored patterns are unchanged.
+
+Co-authored-by: GeneralTony007 <144252170+GeneralTony007@users.noreply.github.com>
+---
+ maigret/utils.py    |  4 ++++
+ tests/test_utils.py | 23 +++++++++++++++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/maigret/utils.py b/maigret/utils.py
+index 12f2eee..8176f6c 100644
+--- a/maigret/utils.py
++++ b/maigret/utils.py
+@@ -111,6 +111,10 @@ class URLMatcher:
+     def make_profile_url_regexp(self, url: str, username_regexp: str = ""):
+         url_main_part = self.extract_main_part(url)
+         prepared_username_regexp = (username_regexp or ".+?").lstrip('^').rstrip('$')
++        if username_regexp.startswith('^') and not username_regexp.endswith('$'):
++            # Maigret applies regexCheck with re.search, so "^[^0-9]" means "does
++            # not start with a digit", and the rest of the username is free.
++            prepared_username_regexp += r"[^/?#]*"
+ 
+         url_regexp = f"({prepared_username_regexp})".join(
+             re.escape(part) for part in url_main_part.split("{username}")
+diff --git a/tests/test_utils.py b/tests/test_utils.py
+index ea4ae80..ce3ec39 100644
+--- a/tests/test_utils.py
++++ b/tests/test_utils.py
+@@ -345,3 +345,26 @@ def test_read_input_file_stdin(monkeypatch):
+     monkeypatch.setattr("sys.stdin", io.StringIO("john\n# skip\nvk_id:1\n"))
+ 
+     assert read_input_file("-", SUPPORTED_IDS) == [("john", None), ("1", "vk_id")]
++
++
++def test_url_regexp_prefix_style_username_regexp():
++    """regexCheck is applied with re.search, so '^[^0-9]' only constrains the first
++    character. Detecting a username from a link must not cut it down to that one."""
++    regexp = URLMatcher.make_profile_url_regexp(
++        'http://www.example.ru/forum/user/{username}/', '^[^0-9]'
++    )
++    match = regexp.match('http://www.example.ru/forum/user/lisa/')
++    assert match and match.group(URLMatcher.USERNAME_GROUP) == 'lisa'
++    assert not regexp.match('http://www.example.ru/forum/user/9lisa/')
++    # the username still stops at the next path part, query or fragment
++    match = regexp.match('http://www.example.ru/forum/user/lisa?tab=1')
++    assert match and match.group(URLMatcher.USERNAME_GROUP) == 'lisa'
++    assert not regexp.match('http://www.example.ru/forum/user/lisa/posts')
++
++
++def test_url_regexp_fully_anchored_username_regexp_is_unchanged():
++    regexp = URLMatcher.make_profile_url_regexp(
++        'https://example.com/{username}', '^[a-z]{3}$'
++    )
++    assert regexp.match('https://example.com/abc')
++    assert not regexp.match('https://example.com/abcd')
+-- 
+2.34.1
+

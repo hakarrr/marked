@@ -1,0 +1,111 @@
+From 090c3f6ddab4ae2722f0803f2801a8deb4b2565d Mon Sep 17 00:00:00 2001
+From: hakarrr <191973953+hakarrr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:49:19 +0530
+Subject: [PATCH] fix(runner): trim whitespace and ports from cli inputs
+
+
+Co-authored-by: GeneralTony007 <144252170+GeneralTony007@users.noreply.github.com>
+---
+ internal/runner/runner.go      | 40 ++++++++++++++++++++++++++++++++++
+ internal/runner/runner_test.go | 22 +++++++++++++++++++
+ 2 files changed, 62 insertions(+)
+
+diff --git a/internal/runner/runner.go b/internal/runner/runner.go
+index 918dd38..2220eb0 100644
+--- a/internal/runner/runner.go
++++ b/internal/runner/runner.go
+@@ -5,7 +5,9 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net"
++	"net/url"
+ 	"os"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -92,6 +94,10 @@ func (r *Runner) process(output chan Output, wg *sync.WaitGroup) {
+ 	}
+ 
+ 	sendItem := func(input string) {
++		input = normalizeInput(input)
++		if input == "" {
++			return
++		}
+ 		if _, ipRange, _ := net.ParseCIDR(input); ipRange != nil {
+ 			cidrInputs, err := mapcidr.IPAddressesAsStream(input)
+ 			if err != nil {
+@@ -272,6 +278,40 @@ func (r *Runner) processInputItemSingle(item string, output chan Output) {
+ 	}
+ }
+ 
++// normalizeInput reduces an input line to the bare host or IP that is checked.
++// It trims surrounding whitespace and drops a URL scheme, path, userinfo and
++// port, so `1.1.1.1:443`, `[2606:4700::1111]:443` and `https://example.com/a`
++// are looked up as `1.1.1.1`, `2606:4700::1111` and `example.com`.
++func normalizeInput(input string) string {
++	input = strings.TrimSpace(input)
++	if input == "" {
++		return ""
++	}
++	if _, ipRange, _ := net.ParseCIDR(input); ipRange != nil {
++		return input
++	}
++	if strings.Contains(input, "://") {
++		if u, err := url.Parse(input); err == nil && u.Hostname() != "" {
++			return u.Hostname()
++		}
++		return input
++	}
++	if iputils.IsIP(input) {
++		return input
++	}
++	if host, port, err := net.SplitHostPort(input); err == nil && host != "" {
++		if _, err := strconv.ParseUint(port, 10, 16); err == nil {
++			return host
++		}
++	}
++	if strings.HasPrefix(input, "[") && strings.HasSuffix(input, "]") {
++		if inner := input[1 : len(input)-1]; iputils.IsIP(inner) {
++			return inner
++		}
++	}
++	return input
++}
++
+ func matchIP(options *Options, data Output) bool {
+ 	if len(options.MatchCdn) == 0 && len(options.MatchCloud) == 0 && len(options.MatchWaf) == 0 {
+ 		return true
+diff --git a/internal/runner/runner_test.go b/internal/runner/runner_test.go
+index a4a5a46..580bbd9 100644
+--- a/internal/runner/runner_test.go
++++ b/internal/runner/runner_test.go
+@@ -38,3 +38,25 @@ func TestRunWithThreadsReturnsEveryInput(t *testing.T) {
+ 		require.Equal(t, 1, got[input])
+ 	}
+ }
++
++func TestNormalizeInput(t *testing.T) {
++	tests := map[string]string{
++		"1.1.1.1":                    "1.1.1.1",
++		"  1.1.1.1\t":                "1.1.1.1",
++		"1.1.1.1:443":                "1.1.1.1",
++		"2606:4700::1111":            "2606:4700::1111",
++		"[2606:4700::1111]":          "2606:4700::1111",
++		"[2606:4700::1111]:443":      "2606:4700::1111",
++		"example.com":                "example.com",
++		" example.com ":              "example.com",
++		"example.com:8080":           "example.com",
++		"https://example.com/a?b=c":  "example.com",
++		"http://user@example.com:80": "example.com",
++		"1.1.1.0/24":                 "1.1.1.0/24",
++		" 2606:4700::/120 ":          "2606:4700::/120",
++		"   ":                        "",
++	}
++	for in, want := range tests {
++		require.Equal(t, want, normalizeInput(in), "input %q", in)
++	}
++}
+-- 
+2.34.1
+

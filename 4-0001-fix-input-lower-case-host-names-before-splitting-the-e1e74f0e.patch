@@ -1,0 +1,50 @@
+From 8433ef1e24bfb6fc80dfec07ae7795e99106919e Mon Sep 17 00:00:00 2001
+From: hakarrr <191973953+hakarrr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:50:17 +0530
+Subject: [PATCH] fix(input): lower case host names before splitting them
+
+
+Co-authored-by: GeneralTony007 <144252170+GeneralTony007@users.noreply.github.com>
+---
+ inputs.go      |  6 ++++--
+ inputs_test.go | 10 ++++++++++
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/inputs.go b/inputs.go
+index 5d34c61..d1a47b3 100644
+--- a/inputs.go
++++ b/inputs.go
+@@ -62,8 +62,10 @@ func NewInput(inputURL string) (*Input, error) {
+ 		}
+ 	}
+ 	// a fully qualified name (`scanme.sh.`) names the same host as `scanme.sh`,
+-	// but the trailing dot breaks public suffix lookup
+-	hostname := strings.TrimSuffix(URL.Hostname(), ".")
++	// but the trailing dot breaks public suffix lookup. Host names are case
++	// insensitive and the public suffix list is lower case, so `Scanme.CO.UK`
++	// would otherwise not be split at `co.uk`.
++	hostname := strings.ToLower(strings.TrimSuffix(URL.Hostname(), "."))
+ 	ivar := &Input{}
+ 	suffix, _ := publicsuffix.PublicSuffix(hostname)
+ 	if strings.Contains(suffix, ".") {
+diff --git a/inputs_test.go b/inputs_test.go
+index 693e2a7..8005d81 100644
+--- a/inputs_test.go
++++ b/inputs_test.go
+@@ -81,3 +81,13 @@ func TestInputTrailingDot(t *testing.T) {
+ 		require.Equal(t, expected, got, v)
+ 	}
+ }
++
++func TestInputUppercase(t *testing.T) {
++	expected, err := NewInput("nested.something.scanme.co.uk")
++	require.Nil(t, err)
++	for _, v := range []string{"NESTED.Something.Scanme.CO.UK", "https://Nested.something.SCANME.co.uk:443/Path"} {
++		got, err := NewInput(v)
++		require.Nilf(t, err, "failed to parse url %v", v)
++		require.Equal(t, expected, got, v)
++	}
++}
+-- 
+2.34.1
+
