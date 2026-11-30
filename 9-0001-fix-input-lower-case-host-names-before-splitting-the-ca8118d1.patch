@@ -1,0 +1,48 @@
+From 23b91b45ccebf928e41bbd3d12ca11271c120d63 Mon Sep 17 00:00:00 2001
+From: hakarrr <191973953+hakarrr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:29:26 +0530
+Subject: [PATCH] fix(input): lower case host names before splitting them
+
+
+Co-authored-by: GeneralTony007 <144252170+GeneralTony007@users.noreply.github.com>
+---
+ inputs.go      |  4 ++--
+ inputs_test.go | 10 ++++++++++
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/inputs.go b/inputs.go
+index 2c6c09f..dab1065 100644
+--- a/inputs.go
++++ b/inputs.go
+@@ -61,8 +61,8 @@ func NewInput(inputURL string) (*Input, error) {
+ 			return nil, fmt.Errorf("input %v is not a valid url , skipping", inputURL)
+ 		}
+ 	}
+-	// strip the trailing dot of an absolute name, publicsuffix rejects it
+-	hostname := strings.TrimSuffix(URL.Hostname(), ".")
++	// publicsuffix only knows lower case names and rejects the trailing dot
++	hostname := strings.ToLower(strings.TrimSuffix(URL.Hostname(), "."))
+ 	ivar := &Input{}
+ 	suffix, _ := publicsuffix.PublicSuffix(hostname)
+ 	if strings.Contains(suffix, ".") {
+diff --git a/inputs_test.go b/inputs_test.go
+index 693e2a7..8005d81 100644
+--- a/inputs_test.go
++++ b/inputs_test.go
+@@ -81,3 +81,13 @@ func TestInputTrailingDot(t *testing.T) {
+ 		require.Equal(t, expected, got, v)
+ 	}
+ }
++
++func TestInputUppercase(t *testing.T) {
++	expected, err := NewInput("nested.something.scanme.co.uk")
++	require.Nil(t, err)
++	for _, v := range []string{"NESTED.Something.Scanme.CO.UK", "https://Nested.something.SCANME.co.uk:443/Path"} {
++		got, err := NewInput(v)
++		require.Nilf(t, err, "failed to parse url %v", v)
++		require.Equal(t, expected, got, v)
++	}
++}
+-- 
+2.34.1
+
