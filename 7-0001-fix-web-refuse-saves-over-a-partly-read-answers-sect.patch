@@ -1,0 +1,763 @@
+From 5259aad95c451d5cdec5fe5444d92e49ee9f674f Mon Sep 17 00:00:00 2001
+From: hakarrr <191973953+hakarrr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:29:29 +0530
+Subject: [PATCH] fix(web): refuse saves over a partly-read answers section,
+ and merge at save time
+
+- api/answers: a section with one unreadable entry still renders but is
+  never replaced (strict parse gates readable; read logic extracted to
+  answers-read.mjs, tested), and the save payload is built from a fresh
+  read at save time so groups and state the CLI apply mode wrote while
+  drafting are not overwritten (409 on conflict)
+- application-questions: block save and draft until the saved answers
+  have loaded, with a retry when the first read fails
+- sensitive-questions: match plural pay wording (pay expectations,
+  salary expectations) so it is never drafted
+
+Co-authored-by: GeneralTony007 <144252170+GeneralTony007@users.noreply.github.com>
+---
+ web/src/app/api/answers/route.ts              | 112 +++++-----------
+ .../answers/application-questions.tsx         |  27 +++-
+ web/src/lib/apply/answer-sync.mjs             |  19 +++
+ web/src/lib/apply/answers-read.mjs            | 116 ++++++++++++++++
+ web/src/lib/apply/answers-snapshot.mjs        |  45 +++++++
+ web/src/lib/apply/sensitive-questions.mjs     |   7 +-
+ web/tests/lib/answer-sync.test.mjs            |  15 ++-
+ web/tests/lib/answers-read.test.mjs           | 125 ++++++++++++++++++
+ web/tests/lib/answers-snapshot.test.mjs       |  51 ++++++-
+ web/tests/lib/sensitive-questions.test.mjs    |  14 ++
+ 10 files changed, 447 insertions(+), 84 deletions(-)
+ create mode 100644 web/src/lib/apply/answers-read.mjs
+ create mode 100644 web/tests/lib/answers-read.test.mjs
+
+diff --git a/web/src/app/api/answers/route.ts b/web/src/app/api/answers/route.ts
+index 557153d9..5bfa253a 100644
+--- a/web/src/app/api/answers/route.ts
++++ b/web/src/app/api/answers/route.ts
+@@ -11,7 +11,8 @@ import { readJsonObject } from "@/lib/json-body";
+ import { buildAnswerPrompt } from "@/lib/apply/answer-prompt.mjs";
+ import { runPlanner, type PlannerField } from "@/lib/apply/planner";
+ import { toAnswers } from "@/lib/apply/planner-answers.mjs";
+-import { buildSavePayload, mayReplaceSection } from "@/lib/apply/answers-snapshot.mjs";
++import { buildSaveFromCurrent, buildSavePayload, mayReplaceSection } from "@/lib/apply/answers-snapshot.mjs";
++import { readAnswersSection } from "@/lib/apply/answers-read.mjs";
+ import { sanitizeQuestions, wordCapFrom, type Question } from "@/lib/apply/questions.mjs";
+ import { isSensitiveQuestion } from "@/lib/apply/sensitive-questions.mjs";
+ import { extractJsonObject } from "@/lib/extract-json-object.mjs";
+@@ -55,14 +56,11 @@ type Stored = {
+ 
+ const EMPTY_REST = { selections: [], fieldValues: [], files: [] };
+ 
+-/**
+- * The section heading, matched here rather than through the core module.
+- *
+- * The whole point of this check is to work when the core reader does not, so it
+- * cannot go through it. One anchored line, the same one
+- * `parseApplicationAnswersSection` looks for.
+- */
+-const SECTION_HEADING = /^## Application Answers\s*$/m;
++const UNREADABLE_SECTION =
++  "this report already has an Application Answers section that could not be read, and saving replaces the whole section. Update application-answers.mjs in your career-ops checkout, then try again.";
++
++const SECTION_CHANGED =
++  "the Application Answers section on this report changed or became unreadable while you worked, and saving replaces the whole section. Reload the page, then try again.";
+ 
+ /**
+  * Load application-answers.mjs out of the user's career-ops checkout.
+@@ -77,17 +75,14 @@ async function loadCore(): Promise<Record<string, Function> | null> {
+ }
+ 
+ /**
+- * Coerce an untrusted list into questions with a definite (possibly empty)
+- * answer, so nothing downstream has to keep testing for `undefined`.
++ * Read the stored section through the core parser, the module that owns the format.
++ *
++ * fs and the dynamic import live here; what the bytes mean lives in
++ * answers-read.mjs, which is also where `readable` gets its strict meaning: a
++ * section that only partially parsed still renders (the page is editable), but
++ * no save replaces it.
+  */
+-function asQuestions(raw: unknown): Question[] {
+-  return sanitizeQuestions(raw).map((q) => ({ ...q, answer: q.answer ?? "" }));
+-}
+-
+-/** Read the stored section through the core parser, the module that owns the format. */
+ async function readStored(file: string): Promise<Stored> {
+-  const blank = { present: false, date: "", state: "", freeText: [], rest: EMPTY_REST };
+-
+   let text: string;
+   try {
+     text = fs.readFileSync(file, "utf8");
+@@ -95,59 +90,11 @@ async function readStored(file: string): Promise<Stored> {
+     // The report cannot be opened at all, so whether it holds a section is
+     // unknowable. Assume it does: a refused save is recoverable, a replaced
+     // section is not.
+-    return { ...blank, readable: false, present: true };
++    return { present: true, readable: false, date: "", state: "", freeText: [], rest: EMPTY_REST };
+   }
+ 
+   const mod = await loadCore();
+-  // An older application-answers.mjs in the user's checkout can still be written
+-  // to while exporting no reader. That is a normal, expected state (this route
+-  // handles the same skew for parseDraftAnswersBlockH below), and it is exactly
+-  // the state in which a save must not replace what it could not read.
+-  if (!mod?.parseApplicationAnswersSection) {
+-    return { ...blank, readable: false, present: SECTION_HEADING.test(text) };
+-  }
+-
+-  try {
+-    // Lenient on purpose. The strict reader exists for modes/apply.md, which is
+-    // about to send a real application and should refuse a section it cannot
+-    // fully read. Here the user is looking at an editable page, so a section
+-    // with one bad line should still render the lines that are fine.
+-    const parsed = mod.parseApplicationAnswersSection(text) as null | Record<string, unknown>;
+-    if (parsed) {
+-      return {
+-        present: true,
+-        readable: true,
+-        date: String(parsed.date ?? ""),
+-        state: String(parsed.state ?? ""),
+-        freeText: asQuestions(parsed.freeText),
+-        source: "saved",
+-        rest: {
+-          selections: Array.isArray(parsed.selections) ? parsed.selections : [],
+-          fieldValues: Array.isArray(parsed.fieldValues) ? parsed.fieldValues : [],
+-          files: Array.isArray(parsed.files) ? parsed.files : [],
+-        },
+-      };
+-    }
+-    // Nothing saved yet. The evaluation may already have drafted answers in
+-    // Block H, and modes/apply.md treats those as a legitimate base for a real
+-    // application, so seed from them rather than showing an empty page. Nothing
+-    // is written until the user saves, which is why `source` is reported back:
+-    // the panel labels seeded content as a suggestion, not as a record.
+-    //
+-    // Optional call, not an oversight. This module is imported from the user's
+-    // own checkout at runtime, which may predate the Block H reader; seeding is
+-    // then simply skipped.
+-    const draft = mod.parseDraftAnswersBlockH?.(text) as null | { freeText?: unknown };
+-    const seeded = asQuestions(draft?.freeText);
+-    if (seeded.length > 0) {
+-      return { ...blank, readable: true, freeText: seeded, source: "block-h" };
+-    }
+-    // Read cleanly, and there is genuinely no section yet. The first save creates
+-    // one, which destroys nothing.
+-    return { ...blank, readable: true };
+-  } catch {
+-    return { ...blank, readable: false, present: SECTION_HEADING.test(text) };
+-  }
++  return readAnswersSection(mod, text) as Stored;
+ }
+ 
+ /**
+@@ -216,21 +163,30 @@ export async function POST(req: Request) {
+   const questions = sanitizeQuestions(body.questions);
+   if (questions.length === 0) return Response.json({ error: "add at least one question" }, { status: 400 });
+ 
++  // Read once up front only to refuse early, before planner minutes are spent.
++  // The save itself re-reads: drafting takes minutes, and the CLI `apply` mode
++  // can write the other answer groups or flip the section's state against the
++  // same report in that window (see buildSaveFromCurrent).
+   const stored = await readStored(file);
+   if (!mayReplaceSection(stored)) {
+-    return Response.json(
+-      {
+-        error:
+-          "this report already has an Application Answers section that could not be read, and saving replaces the whole section. Update application-answers.mjs in your career-ops checkout, then try again.",
+-      },
+-      { status: 409 },
+-    );
++    return Response.json({ error: UNREADABLE_SECTION }, { status: 409 });
+   }
+-  const save = (qs: Question[]) =>
+-    writeStored(file, buildSavePayload({ stored: { state: stored.state, ...stored.rest }, questions: qs, state: body.state }));
++  const save = async (qs: Question[]) => {
++    const planned = await buildSaveFromCurrent({
++      readCurrent: () => readStored(file),
++      questions: qs,
++      state: body.state,
++    });
++    if (planned.conflict || !planned.payload) {
++      return { ok: false as const, conflict: true as const };
++    }
++    const written = await writeStored(file, planned.payload);
++    return { ...written, conflict: false as const };
++  };
+ 
+   if (!body.draft) {
+     const saved = await save(questions);
++    if (saved.conflict) return Response.json({ error: SECTION_CHANGED }, { status: 409 });
+     if (!saved.ok) return Response.json({ error: `could not save: ${saved.error}` }, { status: 500 });
+     return Response.json({ ok: true, questions, drafted: 0 });
+   }
+@@ -255,6 +211,7 @@ export async function POST(req: Request) {
+   const todo = blank.filter((q) => !isSensitiveQuestion(q.question)).map((q, i) => ({ q, id: `q${i}` }));
+   if (todo.length === 0) {
+     const saved = await save(questions);
++    if (saved.conflict) return Response.json({ error: SECTION_CHANGED }, { status: 409 });
+     if (!saved.ok) return Response.json({ error: `could not save: ${saved.error}` }, { status: 500 });
+     return Response.json({
+       ok: true,
+@@ -339,6 +296,7 @@ export async function POST(req: Request) {
+   const drafted = drafts.size;
+ 
+   const saved = await save(merged);
++  if (saved.conflict) return Response.json({ error: SECTION_CHANGED }, { status: 409 });
+   if (!saved.ok) return Response.json({ error: `drafted, but could not save: ${saved.error}` }, { status: 500 });
+   return Response.json({
+     ok: true,
+diff --git a/web/src/components/answers/application-questions.tsx b/web/src/components/answers/application-questions.tsx
+index 314984a1..b8ed6451 100644
+--- a/web/src/components/answers/application-questions.tsx
++++ b/web/src/components/answers/application-questions.tsx
+@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
+ import { Loader2, Plus, Sparkles, Trash2, Check } from "lucide-react";
+ import { splitQuestions, wordCapFrom } from "@/lib/apply/questions.mjs";
+ import { isSensitiveQuestion } from "@/lib/apply/sensitive-questions.mjs";
+-import { mergeDraftedAnswers, sameAnswers } from "@/lib/apply/answer-sync.mjs";
++import { canSaveAnswers, mergeDraftedAnswers, sameAnswers } from "@/lib/apply/answer-sync.mjs";
+ 
+ // Application follow-up questions, on the job page.
+ //
+@@ -62,6 +62,10 @@ export function ApplicationQuestions({ n }: { n: string }) {
+   const [busy, setBusy] = useState<null | "save" | "draft">(null);
+   const [error, setError] = useState<string | null>(null);
+   const [source, setSource] = useState<"saved" | "block-h" | null>(null);
++  // True only after the saved answers have actually loaded. A save replaces
++  // what is stored, so until then saving (and drafting, which ends in a save)
++  // stays blocked: the screen would be writing an unread report.
++  const [loadedOk, setLoadedOk] = useState(false);
+   // The list as the report last confirmed holding it, or null while nothing has
+   // been written. "Saved" is then a comparison rather than a flag, so no edit
+   // path can forget to clear it and an edit typed and undone goes back to saved.
+@@ -71,6 +75,7 @@ export function ApplicationQuestions({ n }: { n: string }) {
+     try {
+       const r = await fetch(`/api/answers?n=${encodeURIComponent(n)}`);
+       const j = await r.json();
++      if (!r.ok) throw new Error(String(j?.error || r.status));
+       if (Array.isArray(j.freeText)) {
+         setQuestions(j.freeText);
+         // Only a saved section is on disk. Block H content is a draft from the
+@@ -78,8 +83,13 @@ export function ApplicationQuestions({ n }: { n: string }) {
+         if (j.source === "saved") setOnDisk(j.freeText);
+       }
+       if (j.source === "saved" || j.source === "block-h") setSource(j.source);
++      setLoadedOk(true);
++      setError(null);
+     } catch {
+-      /* best effort: an empty section is the normal starting state */
++      // A failed read is not an empty section. Saving is blocked until the
++      // saved answers load, or a paste-and-save writes over what was never shown.
++      setLoadedOk(false);
++      setError("The saved answers could not be loaded. Saving stays blocked until they are.");
+     } finally {
+       setLoading(false);
+     }
+@@ -249,7 +259,7 @@ export function ApplicationQuestions({ n }: { n: string }) {
+           <button
+             type="button"
+             onClick={() => post({ draft: true, cliId: cli }, "draft")}
+-            disabled={busy !== null || draftable === 0 || !cli}
++            disabled={!loadedOk || busy !== null || draftable === 0 || !cli}
+             title={
+               !cli
+                 ? "Choose an AI tool in Config first"
+@@ -268,7 +278,7 @@ export function ApplicationQuestions({ n }: { n: string }) {
+           <button
+             type="button"
+             onClick={() => post({}, "save")}
+-            disabled={busy !== null || questions.length === 0}
++            disabled={!canSaveAnswers({ loaded: loadedOk, busy, count: questions.length })}
+             className="inline-flex items-center gap-1.5 rounded-full border border-border px-3.5 py-1.5 text-xs text-muted transition-colors hover:text-foreground disabled:opacity-50"
+           >
+             {busy === "save" ? <Loader2 className="size-3.5 animate-spin" /> : saved ? <Check className="size-3.5" /> : null}
+@@ -283,6 +293,15 @@ export function ApplicationQuestions({ n }: { n: string }) {
+           Those are yours to answer.
+         </p>
+         {error && <p className="mt-2 text-xs text-rose-400">{error}</p>}
++        {!loadedOk && (
++          <button
++            type="button"
++            onClick={() => void load()}
++            className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-border px-3.5 py-1.5 text-xs text-muted transition-colors hover:text-foreground"
++          >
++            Try loading the saved answers again
++          </button>
++        )}
+       </div>
+     </section>
+   );
+diff --git a/web/src/lib/apply/answer-sync.mjs b/web/src/lib/apply/answer-sync.mjs
+index d07f1ad3..f34117fe 100644
+--- a/web/src/lib/apply/answer-sync.mjs
++++ b/web/src/lib/apply/answer-sync.mjs
+@@ -109,3 +109,22 @@ export function sameAnswers(a, b) {
+     (item, i) => questionOf(item) === questionOf(b[i]) && answerOf(item) === answerOf(b[i]),
+   );
+ }
++
++/**
++ * Whether a save (or a draft, which ends in a save) may run.
++ *
++ * A save replaces the stored section with the list on screen, so the saved
++ * answers are the base the save is written against. Until they have loaded -
++ * the first fetch is in flight or failed - the screen is showing an empty list
++ * over a section it knows nothing about, and saving writes that emptiness over
++ * real answers. The server has its own refusal for a section it cannot read;
++ * this gate is for the section the CLIENT has not read. `busy` is included so
++ * the button's disabled state is one answer, not three conditions that can
++ * drift apart.
++ *
++ * @param {{loaded: boolean, busy: unknown, count: number}} opts
++ * @returns {boolean}
++ */
++export function canSaveAnswers({ loaded, busy, count }) {
++  return loaded === true && busy === null && count > 0;
++}
+diff --git a/web/src/lib/apply/answers-read.mjs b/web/src/lib/apply/answers-read.mjs
+new file mode 100644
+index 00000000..99359766
+--- /dev/null
++++ b/web/src/lib/apply/answers-read.mjs
+@@ -0,0 +1,116 @@
++/**
++ * answers-read.mjs - read a report's `## Application Answers` section for the job page.
++ *
++ * This is the read half of the panel's save safety, extracted from the route so
++ * it can be tested: the route owns fs and the dynamic import of the user's
++ * checkout, this module owns what the bytes mean.
++ *
++ * The display and the save disagree about how much trust a partial read earns.
++ * The panel shows an editable page, so a section with one bad line should still
++ * render the lines that are fine: the parse is the lenient default. But
++ * `upsertApplicationAnswersSection` REPLACES the whole section on save, so the
++ * parts that could not be read would be deleted by the next save. The strict
++ * reader exists for exactly this refusal (modes/apply.md already refuses the
++ * same section), so readability for saving is a strict parse: one unreadable
++ * entry and `readable` is false, `mayReplaceSection` refuses, and the candidate
++ * keeps their section. A refused save is recoverable; a replaced one is not.
++ *
++ * Plain .mjs and one relative import, same reason as questions.mjs: `web/`'s
++ * test runner is `node --test tests/**\/*.test.mjs`, so a .ts file or one
++ * reaching through the `@/` alias cannot be tested at all.
++ */
++
++import { sanitizeQuestions } from "./questions.mjs";
++
++/**
++ * The section heading, matched here rather than through the core module.
++ *
++ * The whole point of this check is to work when the core reader does not, so it
++ * cannot go through it. One anchored line, the same one
++ * `parseApplicationAnswersSection` looks for.
++ */
++export const ANSWERS_SECTION_HEADING = /^## Application Answers\s*$/m;
++
++const EMPTY_REST = { selections: [], fieldValues: [], files: [] };
++
++/**
++ * Coerce an untrusted list into questions with a definite (possibly empty)
++ * answer, so nothing downstream has to keep testing for `undefined`.
++ */
++function asQuestions(raw) {
++  return sanitizeQuestions(raw).map((q) => ({ ...q, answer: q.answer ?? "" }));
++}
++
++/**
++ * Read the stored section through the core parser, the module that owns the format.
++ *
++ * @param {Record<string, Function> | null} mod The loaded application-answers.mjs,
++ *   or null when the import failed. An older checkout can still be written to
++ *   while exporting no reader; that is a normal, expected state, and it is
++ *   exactly the state in which a save must not replace what it could not read.
++ * @param {string} text The report's full markdown.
++ * @returns {{
++ *   present: boolean,
++ *   readable: boolean,
++ *   date: string,
++ *   state: string,
++ *   freeText: Array<{question: string, answer: string}>,
++ *   source?: "saved" | "block-h",
++ *   rest: {selections: unknown[], fieldValues: unknown[], files: unknown[]},
++ * }} `readable` answers one question only: may a save replace this section.
++ */
++export function readAnswersSection(mod, text) {
++  const blank = { present: false, readable: true, date: "", state: "", freeText: [], rest: EMPTY_REST };
++
++  if (!mod?.parseApplicationAnswersSection) {
++    return { ...blank, readable: false, present: ANSWERS_SECTION_HEADING.test(text) };
++  }
++
++  try {
++    const parsed = mod.parseApplicationAnswersSection(text);
++    if (parsed) {
++      // The strict pass is not a second opinion about the same read. The lenient
++      // result above is for the screen; the strict result is for the save. One
++      // unreadable entry flips `readable`, and the save is refused while the
++      // page still shows every line that parsed.
++      let readable = true;
++      try {
++        mod.parseApplicationAnswersSection(text, { strict: true });
++      } catch {
++        readable = false;
++      }
++      return {
++        present: true,
++        readable,
++        date: String(parsed.date ?? ""),
++        state: String(parsed.state ?? ""),
++        freeText: asQuestions(parsed.freeText),
++        source: "saved",
++        rest: {
++          selections: Array.isArray(parsed.selections) ? parsed.selections : [],
++          fieldValues: Array.isArray(parsed.fieldValues) ? parsed.fieldValues : [],
++          files: Array.isArray(parsed.files) ? parsed.files : [],
++        },
++      };
++    }
++    // Nothing saved yet. The evaluation may already have drafted answers in
++    // Block H, and modes/apply.md treats those as a legitimate base for a real
++    // application, so seed from them rather than showing an empty page. Nothing
++    // is written until the user saves, which is why `source` is reported back:
++    // the panel labels seeded content as a suggestion, not a record.
++    //
++    // Optional call, not an oversight. This module is imported from the user's
++    // own checkout at runtime, which may predate the Block H reader; seeding is
++    // then simply skipped.
++    const draft = mod.parseDraftAnswersBlockH?.(text);
++    const seeded = asQuestions(draft?.freeText);
++    if (seeded.length > 0) {
++      return { ...blank, freeText: seeded, source: "block-h" };
++    }
++    // Read cleanly, and there is genuinely no section yet. The first save creates
++    // one, which destroys nothing.
++    return blank;
++  } catch {
++    return { ...blank, readable: false, present: ANSWERS_SECTION_HEADING.test(text) };
++  }
++}
+diff --git a/web/src/lib/apply/answers-snapshot.mjs b/web/src/lib/apply/answers-snapshot.mjs
+index 1fd4c926..1655981d 100644
+--- a/web/src/lib/apply/answers-snapshot.mjs
++++ b/web/src/lib/apply/answers-snapshot.mjs
+@@ -83,3 +83,48 @@ export function buildSavePayload({ stored = {}, questions = [], state }) {
+     files: asList(stored.files),
+   };
+ }
++
++/**
++ * Build the payload for a save against what the report holds NOW.
++ *
++ * Drafting runs a planner for minutes. In that window the CLI `apply` mode can
++ * fill a real form against the same report: it writes the three groups this
++ * panel does not edit and can flip the section to `submitted`. A payload built
++ * from the read taken when the page opened then writes the OLD empty groups over
++ * the new ones and drops the section back to `filled` - the exact loss
++ * `buildSavePayload` exists to prevent, arriving through time instead of through
++ * a missing field. So the snapshot the save carries is read at save time, not
++ * remembered from page load.
++ *
++ * The refusal is re-checked on that fresh read for the same reason: a section
++ * that was readable when the page opened can be replaced by one that is not
++ * while the planner runs.
++ *
++ * `freeText` still comes from the request, not from the fresh read: the answers
++ * on screen are the edit the candidate is making, and the route's own merge
++ * (answer-sync.mjs) is what protects keystrokes landed during the draft.
++ *
++ * @param {{readCurrent: () => Promise<StoredSnapshot & {readable?: boolean, present?: boolean}> | (StoredSnapshot & {readable?: boolean, present?: boolean}),
++ *   questions: Array<{question: string, answer: string}>, state?: string}} opts
++ *   `readCurrent` re-reads the stored section at save time.
++ * @returns {Promise<{conflict: boolean, payload: ReturnType<typeof buildSavePayload> | null}>}
++ *   `conflict: true` when the current section exists and could not be read;
++ *   the caller answers 409 and writes nothing.
++ */
++export async function buildSaveFromCurrent({ readCurrent, questions = [], state }) {
++  const current = await readCurrent();
++  if (!mayReplaceSection(current)) return { conflict: true, payload: null };
++  return {
++    conflict: false,
++    payload: buildSavePayload({
++      stored: {
++        state: current.state,
++        selections: current.selections,
++        fieldValues: current.fieldValues,
++        files: current.files,
++      },
++      questions,
++      state,
++    }),
++  };
++}
+diff --git a/web/src/lib/apply/sensitive-questions.mjs b/web/src/lib/apply/sensitive-questions.mjs
+index 2a0b1c20..10841fe7 100644
+--- a/web/src/lib/apply/sensitive-questions.mjs
++++ b/web/src/lib/apply/sensitive-questions.mjs
+@@ -61,9 +61,14 @@ export const SENSITIVE_PATTERNS = [
+     // Pay. "compensation" is included knowing it also catches a question about
+     // designing someone else's comp plan; that answer is one the candidate can
+     // write, and the alternative is an invented salary expectation.
++    //
++    // Every compound takes an optional plural: "expectation" ends in a word
++    // character, so the trailing \b makes the singular alone miss "pay
++    // expectations" - the phrasing real forms actually use - while "salary
++    // expectations" only ever matched by accident of the bare `salary`.
+     category: "salary",
+     pattern:
+-      /\b(salary|salaries|compensation|remuneration|current pay|expected pay|desired pay|pay expectation|pay range|expected rate|desired rate|rate expectation|hourly rate|day rate|equity expectation|bonus expectation)\b/i,
++      /\b(salary|salaries|compensation|remuneration|current pay|expected pay|desired pay|salary expectations?|pay expectations?|pay range|expected rate|desired rate|rate expectations?|hourly rate|day rate|equity expectations?|bonus expectations?)\b/i,
+   },
+   {
+     // Protected characteristics, plus the self-identification blocks that carry
+diff --git a/web/tests/lib/answer-sync.test.mjs b/web/tests/lib/answer-sync.test.mjs
+index 028ee433..0128e0cc 100644
+--- a/web/tests/lib/answer-sync.test.mjs
++++ b/web/tests/lib/answer-sync.test.mjs
+@@ -16,7 +16,7 @@
+ 
+ import { test } from "node:test";
+ import assert from "node:assert/strict";
+-import { mergeDraftedAnswers, sameAnswers } from "../../src/lib/apply/answer-sync.mjs";
++import { canSaveAnswers, mergeDraftedAnswers, sameAnswers } from "../../src/lib/apply/answer-sync.mjs";
+ 
+ const q = (question, answer = "") => ({ question, answer });
+ 
+@@ -142,3 +142,16 @@ test("sameAnswers with nothing on disk is false, not a crash", () => {
+   assert.equal(sameAnswers(undefined, []), false);
+   assert.equal(sameAnswers([], []), true, "two empty lists genuinely do match");
+ });
++
++test("saving is blocked until the saved answers have loaded", () => {
++  // #8061 review: a save replaces the stored section with the list on screen,
++  // so before the first successful read the screen holds an empty list over a
++  // section it knows nothing about.
++  assert.equal(canSaveAnswers({ loaded: false, busy: null, count: 3 }), false);
++  assert.equal(canSaveAnswers({ loaded: true, busy: null, count: 3 }), true);
++  // A failed load and a slow one are the same answer.
++  assert.equal(canSaveAnswers({ loaded: false, busy: null, count: 0 }), false);
++  // Busy or empty stays disabled either way.
++  assert.equal(canSaveAnswers({ loaded: true, busy: "save", count: 3 }), false);
++  assert.equal(canSaveAnswers({ loaded: true, busy: null, count: 0 }), false);
++});
+diff --git a/web/tests/lib/answers-read.test.mjs b/web/tests/lib/answers-read.test.mjs
+new file mode 100644
+index 00000000..c135bc11
+--- /dev/null
++++ b/web/tests/lib/answers-read.test.mjs
+@@ -0,0 +1,125 @@
++// The job page's save replaces the WHOLE `## Application Answers` section, so
++// everything hinges on how much of the section the read understood. This module
++// is where that decision lives:
++//
++// - a fully readable section is saveable, and the three groups the panel does
++//   not edit are carried so the save cannot drop them;
++// - a section with even one unreadable entry still RENDERS (the page is
++//   editable; hiding good lines helps no one) but is never replaceable:
++//   `readable` is false and mayReplaceSection refuses the save;
++// - a missing reader (an older application-answers.mjs in the user's checkout)
++//   is the same answer: never replace what could not be read;
++// - no section at all is the only state a first save may replace.
++//
++// The strict refusal these tests lean on is the core parser's own, pinned by
++// tests/application-answers.test.mjs section 7b; here it is the integration
++// that is pinned: the panel's read actually asks for it.
++//
++// Run:  node --test tests/lib/answers-read.test.mjs
++
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import {
++  formatApplicationAnswersSection,
++  parseApplicationAnswersSection,
++} from "../../../application-answers.mjs";
++import { readAnswersSection, ANSWERS_SECTION_HEADING } from "../../src/lib/apply/answers-read.mjs";
++import { mayReplaceSection } from "../../src/lib/apply/answers-snapshot.mjs";
++
++const core = { parseApplicationAnswersSection };
++
++const SNAPSHOT = {
++  date: "2026-06-30",
++  state: "submitted",
++  freeText: [{ question: "Why this role?", answer: "Production AI agent experience." }],
++  selections: [{ question: "Work authorization", selection: "Yes" }],
++  fieldValues: [{ question: "Notice period", answer: "30 days" }],
++  files: [{ field: "CV", path: "output/acme-cv.pdf", version: "v3" }],
++};
++
++const REPORT = `# Report
++
++${formatApplicationAnswersSection(SNAPSHOT)}
++`;
++
++test("a fully readable section is saveable and carries the unedited groups", () => {
++  const stored = readAnswersSection(core, REPORT);
++  assert.equal(stored.present, true);
++  assert.equal(stored.readable, true);
++  assert.equal(stored.state, "submitted");
++  assert.equal(stored.source, "saved");
++  assert.equal(stored.freeText[0].question, "Why this role?");
++  assert.equal(stored.rest.selections.length, 1);
++  assert.equal(stored.rest.fieldValues.length, 1);
++  assert.equal(stored.rest.files.length, 1);
++  assert.equal(mayReplaceSection(stored), true);
++});
++
++test("one unreadable entry leaves the page readable but blocks the save", () => {
++  // One malformed line inside an otherwise fine section: the compact-entry
++  // grammar wants `1. **Field:** value`, and this line lost its asterisks.
++  const mangled = REPORT.replace(
++    "1. **Notice period:** 30 days",
++    "1. Notice period: 30 days",
++  );
++  assert.notEqual(mangled, REPORT, "the mangle must actually change the section");
++
++  const stored = readAnswersSection(core, mangled);
++  // The good lines still render: the candidate sees their answers, not an error.
++  assert.equal(stored.present, true);
++  assert.equal(stored.freeText.length, 1);
++  // ...but part of the section could not be read, so no save replaces it.
++  assert.equal(stored.readable, false);
++  assert.equal(mayReplaceSection(stored), false);
++});
++
++test("a report with no section is readable, so a first save may create one", () => {
++  const stored = readAnswersSection(core, "# Report\n\nNo answers here yet.\n");
++  assert.equal(stored.present, false);
++  assert.equal(stored.readable, true);
++  assert.equal(mayReplaceSection(stored), true);
++});
++
++test("a checkout without the reader is never replaced, section or not", () => {
++  // An older application-answers.mjs exports no parseApplicationAnswersSection
++  // but can still be written to. Both directions matter: with a section the
++  // save is refused; without one the heading check is what decides.
++  assert.equal(readAnswersSection(null, REPORT).readable, false);
++  assert.equal(readAnswersSection(null, REPORT).present, true);
++  assert.equal(readAnswersSection({}, REPORT).present, true);
++
++  const noSection = readAnswersSection(null, "# Report\n\nNothing saved.\n");
++  assert.equal(noSection.readable, false);
++  assert.equal(noSection.present, false);
++});
++
++test("Block H drafts seed the page when nothing is saved yet", () => {
++  const mod = {
++    parseApplicationAnswersSection: () => null,
++    parseDraftAnswersBlockH: () => ({
++      freeText: [{ question: "Why us?", answer: "Drafted at evaluation." }],
++    }),
++  };
++  const stored = readAnswersSection(mod, "# Report\n");
++  assert.equal(stored.present, false);
++  assert.equal(stored.readable, true);
++  assert.equal(stored.source, "block-h");
++  assert.equal(stored.freeText[0].answer, "Drafted at evaluation.");
++});
++
++test("a throwing parser is a refusal, never an empty section", () => {
++  const mod = {
++    parseApplicationAnswersSection: () => {
++      throw new Error("corrupt");
++    },
++  };
++  const stored = readAnswersSection(mod, REPORT);
++  assert.equal(stored.readable, false);
++  assert.equal(stored.present, true);
++  assert.equal(mayReplaceSection(stored), false);
++});
++
++test("the heading constant matches the parser's own anchor", () => {
++  assert.equal(ANSWERS_SECTION_HEADING.test(REPORT), true);
++  assert.equal(ANSWERS_SECTION_HEADING.test("# Report\n"), false);
++});
+diff --git a/web/tests/lib/answers-snapshot.test.mjs b/web/tests/lib/answers-snapshot.test.mjs
+index f83a2911..84360437 100644
+--- a/web/tests/lib/answers-snapshot.test.mjs
++++ b/web/tests/lib/answers-snapshot.test.mjs
+@@ -19,7 +19,12 @@
+ 
+ import { test } from "node:test";
+ import assert from "node:assert/strict";
+-import { buildSavePayload, mayReplaceSection, resolveState } from "../../src/lib/apply/answers-snapshot.mjs";
++import {
++  buildSaveFromCurrent,
++  buildSavePayload,
++  mayReplaceSection,
++  resolveState,
++} from "../../src/lib/apply/answers-snapshot.mjs";
+ 
+ const STORED = {
+   state: "submitted",
+@@ -127,3 +132,47 @@ test("only a literal true counts as readable", () => {
+     );
+   }
+ });
++
++test("a save merges with what the report holds NOW, not what the page first read", async () => {
++  // Drafting runs the planner for minutes. In that window the CLI apply mode
++  // filled a real form against the same report: it wrote the three groups and
++  // marked the section submitted. A payload built from the page-load read would
++  // write the old empty groups over them and reopen a sent application.
++  const writtenWhileDrafting = {
++    readable: true,
++    present: true,
++    state: "submitted",
++    selections: STORED.selections,
++    fieldValues: STORED.fieldValues,
++    files: STORED.files,
++  };
++  const planned = await buildSaveFromCurrent({
++    readCurrent: async () => writtenWhileDrafting,
++    questions: [{ question: "Why us?", answer: "Drafted in the panel." }],
++  });
++  assert.equal(planned.conflict, false);
++  assert.deepEqual(planned.payload.selections, STORED.selections);
++  assert.deepEqual(planned.payload.fieldValues, STORED.fieldValues);
++  assert.deepEqual(planned.payload.files, STORED.files);
++  assert.equal(planned.payload.state, "submitted");
++  // The answers themselves still come from the request: they are the edit.
++  assert.deepEqual(planned.payload.freeText, [{ question: "Why us?", answer: "Drafted in the panel." }]);
++});
++
++test("a section that became unreadable while drafting refuses the save instead", async () => {
++  const planned = await buildSaveFromCurrent({
++    readCurrent: async () => ({ readable: false, present: true }),
++    questions: [{ question: "Why us?", answer: "Drafted in the panel." }],
++  });
++  assert.equal(planned.conflict, true);
++  assert.equal(planned.payload, null);
++});
++
++test("an explicit state request still wins over the fresh read", async () => {
++  const planned = await buildSaveFromCurrent({
++    readCurrent: async () => ({ readable: true, present: true, ...STORED, state: "filled" }),
++    questions: [],
++    state: "submitted",
++  });
++  assert.equal(planned.payload.state, "submitted");
++});
+diff --git a/web/tests/lib/sensitive-questions.test.mjs b/web/tests/lib/sensitive-questions.test.mjs
+index f2824cfa..4c8dea4f 100644
+--- a/web/tests/lib/sensitive-questions.test.mjs
++++ b/web/tests/lib/sensitive-questions.test.mjs
+@@ -118,3 +118,17 @@ test("empty and non-string input is not sensitive, and does not throw", () => {
+     assert.equal(sensitiveCategory(bad), null, `${JSON.stringify(bad)} must be null`);
+   }
+ });
++
++test("plural pay wording is refused the same as the singular", () => {
++  // #8061 review: "expectation" ends in a word character, so a pattern that
++  // only carries the singular misses the phrasing forms actually use.
++  for (const question of [
++    "What are your salary expectations?",
++    "What are your pay expectations?",
++    "Your rate expectations for this contract?",
++    "What are your equity expectations?",
++    "Bonus expectations?",
++  ]) {
++    assert.equal(sensitiveCategory(question), "salary", `must never be drafted: ${question}`);
++  }
++});
+-- 
+2.34.1
+
