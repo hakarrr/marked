@@ -1,0 +1,28 @@
+From 31686b03c2894b0d1c4b17fe3010137e5ee18d80 Mon Sep 17 00:00:00 2001
+From: hakarrr <191973953+hakarrr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 16:26:55 +0530
+Subject: [PATCH] Disable the pixelexit.com check, its member profiles are gone
+ (#3571)
+
+The site is now a XenForo theme storefront: the claimed username NixFifty returns the XenForo 404 page ("Page not found | Pixel Exit"), so the check false-positives every username. Probe evidence in #3571 saw 403s from a datacenter address; from a clean address the member route is simply gone, while the XenForo engine elsewhere (xen-concept.com) still serves profiles.
+
+Co-authored-by: GeneralTony007 <144252170+GeneralTony007@users.noreply.github.com>
+---
+ maigret/resources/data.json | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/maigret/resources/data.json b/maigret/resources/data.json
+index 5a5f037..99c0639 100644
+--- a/maigret/resources/data.json
++++ b/maigret/resources/data.json
+@@ -45940,6 +45940,7 @@
+             "checkType": "status_code"
+         },
+         "pixelexit.com": {
++            "disabled": true,
+             "tags": [
+                 "design",
+                 "discussion",
+-- 
+2.34.1
+
