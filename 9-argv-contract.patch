@@ -1,0 +1,38 @@
+From dd95c543297b77b986b23ae367ab73e3933ec0d5 Mon Sep 17 00:00:00 2001
+From: hakarrr <191973953+hakarrr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 16:20:00 +0530
+Subject: [PATCH] test(web): cover the answers route argv in the core-script
+ contract
+
+CI flagged web/src/app/api/answers/route.ts as a web source spawning a core script with no argv probe. The route stages its payload in a temp file, so a run probe would write a section onto the fixture report for no assertion gain; the flags-only probe puts the route's three flags to application-answers.mjs, whose parseArgs() rejects an unrecognized flag before --help is honoured.
+
+Co-authored-by: GeneralTony007 <144252170+GeneralTony007@users.noreply.github.com>
+---
+ tests/web-core-argv-contract.test.mjs | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/tests/web-core-argv-contract.test.mjs b/tests/web-core-argv-contract.test.mjs
+index 4aea91d7..4c551bf8 100644
+--- a/tests/web-core-argv-contract.test.mjs
++++ b/tests/web-core-argv-contract.test.mjs
+@@ -181,6 +181,17 @@ const CALL_SITES = [
+     args: ['--json'],
+     probe: 'json-any-exit',
+   },
++  {
++    source: 'web/src/app/api/answers/route.ts',
++    script: 'application-answers.mjs',
++    // The route stages the payload in a temp file, so a 'run' probe would
++    // write a section onto the fixture report for no assertion gain: --help
++    // stands in for the write. parseArgs() rejects an unrecognized flag
++    // before --help is honoured, so the probe still fails the day the script
++    // drops one of these flags.
++    args: ['--report', '{{report}}', '--input', 'answers.json', '--state', 'filled'],
++    probe: 'flags-only',
++  },
+   {
+     source: 'web/src/lib/core/pipeline.ts',
+     script: null,
+-- 
+2.34.1
+
